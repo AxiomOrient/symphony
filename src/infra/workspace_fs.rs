@@ -12,6 +12,21 @@ use crate::{
     },
 };
 
+async fn remove_artifact(path: PathBuf) -> Result<(), SymphonyError> {
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) => {
+            if metadata.is_dir() {
+                tokio::fs::remove_dir_all(&path).await?;
+            } else {
+                tokio::fs::remove_file(&path).await?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FsWorkspaceStore;
 
@@ -38,20 +53,10 @@ impl FsWorkspaceStore {
     }
 
     async fn cleanup_transient_artifacts(path: &Path) -> Result<(), SymphonyError> {
-        for artifact in ["tmp", ".elixir_ls"] {
-            let artifact_path = path.join(artifact);
-            match tokio::fs::symlink_metadata(&artifact_path).await {
-                Ok(metadata) => {
-                    if metadata.is_dir() {
-                        tokio::fs::remove_dir_all(&artifact_path).await?;
-                    } else {
-                        tokio::fs::remove_file(&artifact_path).await?;
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        tokio::try_join!(
+            remove_artifact(path.join("tmp")),
+            remove_artifact(path.join(".elixir_ls")),
+        )?;
         Ok(())
     }
 

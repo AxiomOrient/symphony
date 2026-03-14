@@ -211,8 +211,8 @@ where
                 continue;
             }
 
-            let should_dispatch = {
-                let state = self.state.lock().await;
+            let claimed = {
+                let mut state = self.state.lock().await;
                 if state.claimed.contains(&issue.id) {
                     false
                 } else {
@@ -223,17 +223,17 @@ where
                     let in_state = *running_by_state
                         .get(&issue.state.to_lowercase())
                         .unwrap_or(&0usize);
-                    slots > 0 && allowed_for_state(&loaded.config, in_state, &issue.state)
+                    if slots > 0 && allowed_for_state(&loaded.config, in_state, &issue.state) {
+                        state.claimed.insert(issue.id.clone());
+                        true
+                    } else {
+                        false
+                    }
                 }
             };
 
-            if !should_dispatch {
+            if !claimed {
                 continue;
-            }
-
-            {
-                let mut state = self.state.lock().await;
-                state.claimed.insert(issue.id.clone());
             }
 
             self.spawn_attempt(loaded.clone(), issue, None).await;
@@ -569,7 +569,7 @@ where
                             &issue_id,
                             &retry,
                         );
-                        apply_due_retry_decision(&mut state, &loaded.config, &issue_id, &decision)
+                        apply_due_retry_decision(&mut state, &loaded.config, &issue_id, decision)
                     }
                 }
             };
@@ -605,13 +605,12 @@ where
     }
 }
 
-#[allow(dead_code)]
 enum RetryAction {
     Dispatch(Box<Issue>, u32),
     CleanupWorkspace(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum DueRetryDecision {
     Dispatch {
         issue: Issue,
@@ -725,26 +724,24 @@ fn apply_due_retry_decision(
     state: &mut OrchestratorState,
     config: &ServiceConfig,
     issue_id: &str,
-    decision: &DueRetryDecision,
+    decision: DueRetryDecision,
 ) -> Option<RetryAction> {
     match decision {
         DueRetryDecision::Dispatch { issue, attempt } => {
             state.claimed.insert(issue.id.clone());
-            Some(RetryAction::Dispatch(Box::new(issue.clone()), *attempt))
+            Some(RetryAction::Dispatch(Box::new(issue), attempt))
         }
         DueRetryDecision::Reschedule {
             issue,
             attempt,
             error,
         } => {
-            schedule_retry(state, config, issue, *attempt, Some(error.clone()));
+            schedule_retry(state, config, &issue, attempt, Some(error));
             None
         }
         DueRetryDecision::ReleaseClaim { cleanup_identifier } => {
             state.claimed.remove(issue_id);
-            cleanup_identifier
-                .clone()
-                .map(RetryAction::CleanupWorkspace)
+            cleanup_identifier.map(RetryAction::CleanupWorkspace)
         }
     }
 }
