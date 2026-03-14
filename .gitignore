@@ -1,0 +1,41 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+*.rlib
+
+# Coverage and profiler artifacts
+*.profraw
+*.profdata
+/coverage/
+/tarpaulin-report.html
+
+# Local runtime artifacts
+/WORKFLOW.md
+/tmp/
+/.elixir_ls/
+*.log
+*.out
+*.pid
+*.pid.lock
+*.sock
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+*.local
+*.secret
+*.secrets
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.zed/
+*.swp
+*.swo
+*~
+
+# Shell and direnv state
+.direnv/
