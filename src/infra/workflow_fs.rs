@@ -18,6 +18,46 @@ use crate::{
     domain::{config::ServiceConfig, error::SymphonyError, workflow::WorkflowDefinition},
 };
 
+#[derive(Clone, Copy)]
+enum IssueFieldKind {
+    Scalar,
+    IndexedScalar,
+    IndexedObject(&'static [&'static str]),
+}
+
+#[derive(Clone, Copy)]
+struct LiquidBlock<'a> {
+    content: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct TemplateReference<'a> {
+    value: &'a str,
+}
+
+const ISSUE_FIELD_RULES: &[(&str, IssueFieldKind)] = &[
+    ("id", IssueFieldKind::Scalar),
+    ("identifier", IssueFieldKind::Scalar),
+    ("title", IssueFieldKind::Scalar),
+    ("description", IssueFieldKind::Scalar),
+    ("priority", IssueFieldKind::Scalar),
+    ("state", IssueFieldKind::Scalar),
+    ("branch_name", IssueFieldKind::Scalar),
+    ("url", IssueFieldKind::Scalar),
+    ("labels", IssueFieldKind::IndexedScalar),
+    (
+        "blocked_by",
+        IssueFieldKind::IndexedObject(&["id", "identifier", "state"]),
+    ),
+    ("created_at", IssueFieldKind::Scalar),
+    ("updated_at", IssueFieldKind::Scalar),
+];
+const LIQUID_DELIMITERS: &[(&str, &str)] = &[("{{", "}}"), ("{%", "%}")];
+const REFERENCE_TRIM_CHARS: &[char] = &[',', ':', ';', '(', ')'];
+const ROOT_REFERENCES: &[&str] = &["issue", "attempt"];
+const REFERENCE_START_EXTRA_CHARS: &[char] = &['_'];
+const REFERENCE_BODY_EXTRA_CHARS: &[char] = &['_', '.', '[', ']'];
+
 #[derive(Debug, Clone)]
 pub struct FsWorkflowSource {
     path: PathBuf,
@@ -54,9 +94,25 @@ impl FsWorkflowSource {
 
     fn start_watcher(&self) -> Result<(), SymphonyError> {
         let reload_state = self.reload_state.clone();
+        let target_path = self.path.clone();
+        let target_name = target_path.file_name().map(|name| name.to_os_string());
+        let watch_root = target_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
 
         let mut watcher = recommended_watcher(move |result: notify::Result<notify::Event>| {
-            if result.is_err() {
+            let Ok(event) = result else {
+                return;
+            };
+            let matches_target = event.paths.iter().any(|path| {
+                path == &target_path
+                    || target_name
+                        .as_ref()
+                        .is_some_and(|name| path.file_name() == Some(name.as_os_str()))
+            });
+            if !matches_target {
                 return;
             }
 
@@ -68,7 +124,7 @@ impl FsWorkflowSource {
         })?;
 
         watcher
-            .watch(&self.path, RecursiveMode::NonRecursive)
+            .watch(&watch_root, RecursiveMode::NonRecursive)
             .map_err(|error| SymphonyError::Io {
                 message: error.to_string(),
             })?;
@@ -110,6 +166,7 @@ impl FsWorkflowSource {
         issue: &crate::domain::issue::Issue,
         attempt: Option<u32>,
     ) -> Result<String, SymphonyError> {
+        validate_template_variables(&workflow.prompt_template)?;
         let parser = ParserBuilder::with_stdlib().build().map_err(|error| {
             SymphonyError::TemplateParseError {
                 message: error.to_string(),
@@ -161,6 +218,142 @@ impl WorkflowSource for FsWorkflowSource {
 
     fn subscribe_reload(&self) -> Option<watch::Receiver<u64>> {
         Some(self.reload_state.tx.subscribe())
+    }
+}
+
+fn validate_template_variables(template: &str) -> Result<(), SymphonyError> {
+    for block in liquid_blocks(template) {
+        for reference in variable_references(block.content) {
+            validate_variable_reference(reference.value)?;
+        }
+    }
+    Ok(())
+}
+
+fn liquid_blocks(template: &str) -> Vec<LiquidBlock<'_>> {
+    let mut blocks = Vec::new();
+    let mut remaining = template;
+
+    while let Some(start) = remaining.find('{') {
+        let candidate = &remaining[start..];
+        let Some((open, close)) = liquid_delimiter(candidate) else {
+            remaining = &candidate[1..];
+            continue;
+        };
+
+        let after_open = &candidate[open.len()..];
+        if let Some(end) = after_open.find(close) {
+            blocks.push(LiquidBlock {
+                content: after_open[..end].trim(),
+            });
+            remaining = &after_open[end + close.len()..];
+        } else {
+            break;
+        }
+    }
+
+    blocks
+}
+
+fn variable_references(block: &str) -> Vec<TemplateReference<'_>> {
+    let mut references = Vec::new();
+    let mut chars = block.char_indices().peekable();
+
+    while let Some((start, ch)) = chars.next() {
+        if !is_reference_start(ch) {
+            continue;
+        }
+
+        let mut end = start + ch.len_utf8();
+        while let Some(&(idx, next)) = chars.peek() {
+            if is_reference_char(next) {
+                end = idx + next.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+
+        let candidate = normalized_reference(&block[start..end]);
+        if is_supported_reference(candidate) {
+            references.push(TemplateReference { value: candidate });
+        }
+    }
+
+    references
+}
+
+fn liquid_delimiter(candidate: &str) -> Option<(&'static str, &'static str)> {
+    LIQUID_DELIMITERS
+        .iter()
+        .find_map(|(open, close)| candidate.starts_with(open).then_some((*open, *close)))
+}
+
+fn normalized_reference(candidate: &str) -> &str {
+    candidate.trim_matches(|ch| REFERENCE_TRIM_CHARS.contains(&ch))
+}
+
+fn is_supported_reference(candidate: &str) -> bool {
+    ROOT_REFERENCES.contains(&candidate) || candidate.starts_with("issue.")
+}
+
+fn is_reference_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || REFERENCE_START_EXTRA_CHARS.contains(&ch)
+}
+
+fn is_reference_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || REFERENCE_BODY_EXTRA_CHARS.contains(&ch)
+}
+
+fn validate_variable_reference(reference: &str) -> Result<(), SymphonyError> {
+    if reference == "attempt" || reference == "issue" {
+        return Ok(());
+    }
+
+    let Some(path) = reference.strip_prefix("issue.") else {
+        return Err(SymphonyError::TemplateRenderError {
+            message: format!("unknown template variable: {reference}"),
+        });
+    };
+
+    let field = path
+        .split(['.', '['])
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .ok_or_else(|| SymphonyError::TemplateRenderError {
+            message: format!("unknown template variable: {reference}"),
+        })?;
+
+    issue_field_rule(field)
+        .filter(|rule| path_matches_rule(path, *rule))
+        .map(|_| ())
+        .ok_or_else(|| SymphonyError::TemplateRenderError {
+            message: format!("unknown template variable: {reference}"),
+        })
+}
+
+fn issue_field_rule(field: &str) -> Option<IssueFieldKind> {
+    ISSUE_FIELD_RULES
+        .iter()
+        .find_map(|(name, kind)| (*name == field).then_some(*kind))
+}
+
+fn path_matches_rule(path: &str, rule: IssueFieldKind) -> bool {
+    match rule {
+        IssueFieldKind::Scalar => !path.contains('.') && !path.contains('['),
+        IssueFieldKind::IndexedScalar => path == "labels" || path.starts_with("labels["),
+        IssueFieldKind::IndexedObject(fields) => {
+            path == "blocked_by"
+                || path
+                    .strip_prefix("blocked_by[")
+                    .and_then(|rest| rest.split_once(']').map(|(_, tail)| tail))
+                    .is_some_and(|tail| {
+                        tail.is_empty()
+                            || tail
+                                .strip_prefix('.')
+                                .is_some_and(|field| fields.contains(&field))
+                    })
+        }
     }
 }
 
@@ -360,6 +553,65 @@ mod tests {
     }
 
     #[test]
+    fn strict_render_fails_on_unknown_variables_before_render() {
+        let error = validate_template_variables("{{ issue.missing_field }}").unwrap_err();
+        assert!(matches!(error, SymphonyError::TemplateRenderError { .. }));
+    }
+
+    #[test]
+    fn strict_render_allows_supported_issue_paths_in_tags() {
+        validate_template_variables(
+            "{% if issue.blocked_by[0].state %}{{ issue.identifier }}{% endif %}",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn liquid_delimiter_uses_supported_pairs_table() {
+        assert_eq!(
+            liquid_delimiter("{{ issue.identifier }}"),
+            Some(("{{", "}}"))
+        );
+        assert_eq!(liquid_delimiter("{% if issue %}"), Some(("{%", "%}")));
+        assert_eq!(liquid_delimiter("{ issue }"), None);
+    }
+
+    #[test]
+    fn liquid_blocks_returns_trimmed_block_values() {
+        let blocks = liquid_blocks("a {{ issue.identifier }} b {% if issue %} c");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].content, "issue.identifier");
+        assert_eq!(blocks[1].content, "if issue");
+    }
+
+    #[test]
+    fn variable_references_returns_reference_values() {
+        let references = variable_references("issue.identifier and attempt and other.value");
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[0].value, "issue.identifier");
+        assert_eq!(references[1].value, "attempt");
+    }
+
+    #[test]
+    fn normalized_reference_and_supported_reference_share_rules() {
+        let normalized = normalized_reference("(issue.blocked_by[0].state,");
+        assert_eq!(normalized, "issue.blocked_by[0].state");
+        assert!(is_supported_reference(normalized));
+        assert!(is_supported_reference("attempt"));
+        assert!(!is_supported_reference("other.value"));
+    }
+
+    #[test]
+    fn reference_character_rules_follow_configured_character_sets() {
+        assert!(is_reference_start('_'));
+        assert!(is_reference_start('a'));
+        assert!(!is_reference_start('1'));
+        assert!(is_reference_char(']'));
+        assert!(is_reference_char('7'));
+        assert!(!is_reference_char('-'));
+    }
+
+    #[test]
     fn strict_render_fails_on_unknown_filters() {
         let workflow = WorkflowDefinition {
             config: Map::new(),
@@ -399,8 +651,41 @@ mod tests {
         let source = FsWorkflowSource::new(Some(workflow_path.clone())).unwrap();
         let mut reload_rx = source.subscribe_reload().unwrap();
         let _ = reload_rx.borrow_and_update();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
         tokio::fs::write(&workflow_path, "---\n---\nhello again")
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), reload_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*reload_rx.borrow() > 0);
+    }
+
+    #[tokio::test]
+    async fn workflow_watcher_emits_reload_signal_for_rename_replace_save() {
+        let root = std::env::temp_dir().join(format!(
+            "symphony-workflow-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let workflow_path = root.join("WORKFLOW.md");
+        tokio::fs::write(&workflow_path, "---\n---\nhello")
+            .await
+            .unwrap();
+
+        let source = FsWorkflowSource::new(Some(workflow_path.clone())).unwrap();
+        let mut reload_rx = source.subscribe_reload().unwrap();
+        let _ = reload_rx.borrow_and_update();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let replacement_path = root.join("WORKFLOW.md.tmp");
+        tokio::fs::write(&replacement_path, "---\n---\nhello again")
+            .await
+            .unwrap();
+        tokio::fs::rename(&replacement_path, &workflow_path)
             .await
             .unwrap();
 

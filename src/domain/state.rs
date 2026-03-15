@@ -14,6 +14,9 @@ pub struct LiveSession {
     pub last_codex_event: Option<String>,
     pub last_codex_timestamp: Option<DateTime<Utc>>,
     pub last_codex_message: Option<String>,
+    pub last_reported_input_tokens: u64,
+    pub last_reported_output_tokens: u64,
+    pub last_reported_total_tokens: u64,
     pub codex_input_tokens: u64,
     pub codex_output_tokens: u64,
     pub codex_total_tokens: u64,
@@ -36,7 +39,7 @@ pub struct RetryEntry {
     pub issue_id: String,
     pub identifier: String,
     pub attempt: u32,
-    pub due_at_epoch_ms: i64,
+    pub due_at_ms: u64,
     pub error: Option<String>,
 }
 

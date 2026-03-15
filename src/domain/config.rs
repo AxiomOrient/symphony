@@ -190,10 +190,7 @@ impl ServiceConfig {
 }
 
 fn default_workspace_root() -> String {
-    std::env::temp_dir()
-        .join("symphony_workspaces")
-        .to_string_lossy()
-        .into_owned()
+    "/symphony_workspaces".to_string()
 }
 
 fn string_value(map: &Map<String, Value>, key: &str) -> Option<String> {
@@ -283,10 +280,9 @@ mod tests {
     }
 
     #[test]
-    fn workspace_root_defaults_to_system_temp_directory() {
+    fn workspace_root_defaults_to_spec_path() {
         let config = ServiceConfig::from_workflow_config(&Map::new()).unwrap();
-        let expected = std::env::temp_dir().join("symphony_workspaces");
-        assert_eq!(std::path::PathBuf::from(config.workspace.root), expected);
+        assert_eq!(config.workspace.root, "/symphony_workspaces");
     }
 
     #[test]

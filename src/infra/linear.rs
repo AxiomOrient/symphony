@@ -12,6 +12,109 @@ use crate::{
     },
 };
 
+struct LinearQueryDefinition {
+    query: &'static str,
+    nodes_pointer: &'static str,
+    page_info_pointer: Option<&'static str>,
+}
+
+const CANDIDATE_ISSUES_QUERY: LinearQueryDefinition = LinearQueryDefinition {
+    query: r#"
+query CandidateIssues($projectSlug: String!, $stateNames: [String!], $after: String) {
+  issues(
+    first: 50
+    after: $after
+    filter: {
+      project: { slugId: { eq: $projectSlug } }
+      state: { name: { in: $stateNames } }
+    }
+  ) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id identifier title description priority url branchName createdAt updatedAt
+      state { name }
+      labels { nodes { name } }
+      inverseRelations {
+        nodes {
+          type
+          issue { id identifier state { name } }
+        }
+      }
+    }
+  }
+}
+"#,
+    nodes_pointer: "/data/issues/nodes",
+    page_info_pointer: Some("/data/issues/pageInfo"),
+};
+
+const ISSUES_BY_STATES_QUERY: LinearQueryDefinition = LinearQueryDefinition {
+    query: r#"
+query IssuesByStates($projectSlug: String!, $stateNames: [String!]) {
+  issues(
+    first: 250
+    filter: {
+      project: { slugId: { eq: $projectSlug } }
+      state: { name: { in: $stateNames } }
+    }
+  ) {
+    nodes {
+      id identifier title description priority url branchName createdAt updatedAt
+      state { name }
+      labels { nodes { name } }
+      inverseRelations { nodes { type issue { id identifier state { name } } } }
+    }
+  }
+}
+"#,
+    nodes_pointer: "/data/issues/nodes",
+    page_info_pointer: None,
+};
+
+const ISSUE_STATES_BY_IDS_QUERY: LinearQueryDefinition = LinearQueryDefinition {
+    query: r#"
+query IssueStatesByIds($ids: [ID!]) {
+  issues(filter: { id: { in: $ids } }) {
+    nodes { id state { name } }
+  }
+}
+"#,
+    nodes_pointer: "/data/issues/nodes",
+    page_info_pointer: None,
+};
+
+const ISSUE_LABELS_POINTER: &str = "/labels/nodes";
+const ISSUE_RELATIONS_POINTER: &str = "/inverseRelations/nodes";
+const ISSUE_STATE_POINTER: &str = "/state/name";
+const ISSUE_BRANCH_POINTER: &str = "/branchName";
+const ISSUE_ID_FIELD: &str = "id";
+const ISSUE_IDENTIFIER_FIELD: &str = "identifier";
+const ISSUE_TITLE_FIELD: &str = "title";
+const ISSUE_DESCRIPTION_FIELD: &str = "description";
+const ISSUE_PRIORITY_FIELD: &str = "priority";
+const ISSUE_URL_FIELD: &str = "url";
+const PROJECT_SLUG_VARIABLE: &str = "projectSlug";
+const STATE_NAMES_VARIABLE: &str = "stateNames";
+const AFTER_VARIABLE: &str = "after";
+const IDS_VARIABLE: &str = "ids";
+const BLOCKER_ISSUE_ID_POINTER: &str = "/issue/id";
+const BLOCKER_IDENTIFIER_POINTER: &str = "/issue/identifier";
+const BLOCKER_STATE_POINTER: &str = "/issue/state/name";
+const BLOCKS_RELATION_TYPE: &str = "blocks";
+const CREATED_AT_FIELD: &str = "createdAt";
+const UPDATED_AT_FIELD: &str = "updatedAt";
+
+#[derive(Clone, Copy)]
+enum IssueField {
+    Key(&'static str),
+    Pointer(&'static str),
+}
+
+struct IssueStateRecord {
+    issue_id: String,
+    state_name: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct LinearTracker {
     client: reqwest::Client,
@@ -92,69 +195,31 @@ impl LinearTracker {
     }
 
     fn normalize_issue(node: &Value) -> Result<Issue, SymphonyError> {
-        let labels = node
-            .pointer("/labels/nodes")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("name").and_then(Value::as_str))
-                    .map(|name| name.to_lowercase())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        let blocked_by = node
-            .pointer("/inverseRelations/nodes")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("blocks"))
-                    .map(|item| BlockerRef {
-                        id: item
-                            .pointer("/issue/id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                        identifier: item
-                            .pointer("/issue/identifier")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                        state: item
-                            .pointer("/issue/state/name")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
         Ok(Issue {
-            id: required_str(node, "id")?.to_string(),
-            identifier: required_str(node, "identifier")?.to_string(),
-            title: required_str(node, "title")?.to_string(),
-            description: node
-                .get("description")
-                .and_then(Value::as_str)
+            id: required_issue_str(node, IssueField::Key(ISSUE_ID_FIELD))?.to_string(),
+            identifier: required_issue_str(node, IssueField::Key(ISSUE_IDENTIFIER_FIELD))?
+                .to_string(),
+            title: required_issue_str(node, IssueField::Key(ISSUE_TITLE_FIELD))?.to_string(),
+            description: optional_issue_str(node, IssueField::Key(ISSUE_DESCRIPTION_FIELD))
                 .map(ToString::to_string),
-            priority: node.get("priority").and_then(Value::as_i64),
-            state: node
-                .pointer("/state/name")
-                .and_then(Value::as_str)
+            priority: node.get(ISSUE_PRIORITY_FIELD).and_then(Value::as_i64),
+            state: optional_issue_str(node, IssueField::Pointer(ISSUE_STATE_POINTER))
                 .unwrap_or_default()
                 .to_string(),
-            branch_name: node
-                .pointer("/branchName")
-                .and_then(Value::as_str)
+            branch_name: optional_issue_str(node, IssueField::Pointer(ISSUE_BRANCH_POINTER))
                 .map(ToString::to_string),
-            url: node
-                .get("url")
-                .and_then(Value::as_str)
+            url: optional_issue_str(node, IssueField::Key(ISSUE_URL_FIELD))
                 .map(ToString::to_string),
-            labels,
-            blocked_by,
-            created_at: parse_ts(node.get("createdAt")),
-            updated_at: parse_ts(node.get("updatedAt")),
+            labels: normalize_labels(node),
+            blocked_by: normalize_blockers(node),
+            created_at: parse_ts(optional_issue_value(
+                node,
+                IssueField::Key(CREATED_AT_FIELD),
+            )),
+            updated_at: parse_ts(optional_issue_value(
+                node,
+                IssueField::Key(UPDATED_AT_FIELD),
+            )),
         })
     }
 
@@ -166,47 +231,18 @@ impl LinearTracker {
         let mut out = Vec::new();
 
         loop {
-            let query = r#"
-query CandidateIssues($projectSlug: String!, $stateNames: [String!], $after: String) {
-  issues(
-    first: 50
-    after: $after
-    filter: {
-      project: { slugId: { eq: $projectSlug } }
-      state: { name: { in: $stateNames } }
-    }
-  ) {
-    pageInfo { hasNextPage endCursor }
-    nodes {
-      id identifier title description priority url branchName createdAt updatedAt
-      state { name }
-      labels { nodes { name } }
-      inverseRelations {
-        nodes {
-          type
-          issue { id identifier state { name } }
-        }
-      }
-    }
-  }
-}
-"#;
-            let variables = json!({
-                "projectSlug": config.tracker.project_slug.clone().ok_or(SymphonyError::MissingTrackerProjectSlug)?,
-                "stateNames": config.tracker.active_states,
-                "after": cursor,
-            });
-            let payload = self.post_graphql(config, query, variables).await?;
-            let issues = payload
-                .pointer("/data/issues/nodes")
-                .and_then(Value::as_array)
-                .ok_or(SymphonyError::LinearUnknownPayload)?;
+            let payload = self
+                .post_graphql(
+                    config,
+                    CANDIDATE_ISSUES_QUERY.query,
+                    project_state_variables(config, json!({ AFTER_VARIABLE: cursor }))?,
+                )
+                .await?;
+            let issues = query_nodes(&payload, &CANDIDATE_ISSUES_QUERY)?;
             for node in issues {
                 out.push(Self::normalize_issue(node)?);
             }
-            let page_info = payload
-                .pointer("/data/issues/pageInfo")
-                .ok_or(SymphonyError::LinearUnknownPayload)?;
+            let page_info = query_page_info(&payload, &CANDIDATE_ISSUES_QUERY)?;
             let has_next = page_info
                 .get("hasNextPage")
                 .and_then(Value::as_bool)
@@ -254,38 +290,14 @@ impl IssueTracker for LinearTracker {
         if states.is_empty() {
             return Ok(Vec::new());
         }
-        let query = r#"
-query IssuesByStates($projectSlug: String!, $stateNames: [String!]) {
-  issues(
-    first: 250
-    filter: {
-      project: { slugId: { eq: $projectSlug } }
-      state: { name: { in: $stateNames } }
-    }
-  ) {
-    nodes {
-      id identifier title description priority url branchName createdAt updatedAt
-      state { name }
-      labels { nodes { name } }
-      inverseRelations { nodes { type issue { id identifier state { name } } } }
-    }
-  }
-}
-"#;
         let payload = self
             .post_graphql(
                 config,
-                query,
-                json!({
-                    "projectSlug": config.tracker.project_slug.clone().ok_or(SymphonyError::MissingTrackerProjectSlug)?,
-                    "stateNames": states,
-                }),
+                ISSUES_BY_STATES_QUERY.query,
+                project_state_variables(config, json!({ STATE_NAMES_VARIABLE: states }))?,
             )
             .await?;
-        let nodes = payload
-            .pointer("/data/issues/nodes")
-            .and_then(Value::as_array)
-            .ok_or(SymphonyError::LinearUnknownPayload)?;
+        let nodes = query_nodes(&payload, &ISSUES_BY_STATES_QUERY)?;
         nodes.iter().map(Self::normalize_issue).collect()
     }
 
@@ -297,36 +309,126 @@ query IssuesByStates($projectSlug: String!, $stateNames: [String!]) {
         if issue_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let query = r#"
-query IssueStatesByIds($ids: [ID!]) {
-  issues(filter: { id: { in: $ids } }) {
-    nodes { id state { name } }
-  }
-}
-"#;
         let payload = self
-            .post_graphql(config, query, json!({ "ids": issue_ids }))
+            .post_graphql(
+                config,
+                ISSUE_STATES_BY_IDS_QUERY.query,
+                json!({ IDS_VARIABLE: issue_ids }),
+            )
             .await?;
-        let nodes = payload
-            .pointer("/data/issues/nodes")
-            .and_then(Value::as_array)
-            .ok_or(SymphonyError::LinearUnknownPayload)?;
+        let nodes = query_nodes(&payload, &ISSUE_STATES_BY_IDS_QUERY)?;
         Ok(nodes
             .iter()
-            .filter_map(|node| {
-                Some((
-                    node.get("id")?.as_str()?.to_string(),
-                    node.pointer("/state/name")?.as_str()?.to_string(),
-                ))
-            })
+            .filter_map(issue_state_record)
+            .map(|record| (record.issue_id, record.state_name))
             .collect())
     }
 }
 
-fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, SymphonyError> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
+fn optional_issue_value(value: &Value, field: IssueField) -> Option<&Value> {
+    match field {
+        IssueField::Key(key) => value.get(key),
+        IssueField::Pointer(pointer) => value.pointer(pointer),
+    }
+}
+
+fn required_issue_str(value: &Value, field: IssueField) -> Result<&str, SymphonyError> {
+    optional_issue_str(value, field).ok_or(SymphonyError::LinearUnknownPayload)
+}
+
+fn optional_issue_str(value: &Value, field: IssueField) -> Option<&str> {
+    optional_issue_value(value, field).and_then(Value::as_str)
+}
+
+fn issue_state_record(node: &Value) -> Option<IssueStateRecord> {
+    Some(IssueStateRecord {
+        issue_id: optional_issue_str(node, IssueField::Key(ISSUE_ID_FIELD))?.to_string(),
+        state_name: optional_issue_str(node, IssueField::Pointer(ISSUE_STATE_POINTER))?.to_string(),
+    })
+}
+
+fn normalize_labels(node: &Value) -> Vec<String> {
+    node.pointer(ISSUE_LABELS_POINTER)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("name").and_then(Value::as_str))
+                .map(|name| name.to_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_blockers(node: &Value) -> Vec<BlockerRef> {
+    node.pointer(ISSUE_RELATIONS_POINTER)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("type").and_then(Value::as_str) == Some(BLOCKS_RELATION_TYPE)
+                })
+                .map(normalize_blocker)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_blocker(item: &Value) -> BlockerRef {
+    BlockerRef {
+        id: optional_issue_str(item, IssueField::Pointer(BLOCKER_ISSUE_ID_POINTER))
+            .map(ToString::to_string),
+        identifier: optional_issue_str(item, IssueField::Pointer(BLOCKER_IDENTIFIER_POINTER))
+            .map(ToString::to_string),
+        state: optional_issue_str(item, IssueField::Pointer(BLOCKER_STATE_POINTER))
+            .map(ToString::to_string),
+    }
+}
+
+fn project_state_variables(config: &ServiceConfig, extra: Value) -> Result<Value, SymphonyError> {
+    let mut variables = match extra {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    variables.insert(
+        PROJECT_SLUG_VARIABLE.to_string(),
+        Value::String(
+            config
+                .tracker
+                .project_slug
+                .clone()
+                .ok_or(SymphonyError::MissingTrackerProjectSlug)?,
+        ),
+    );
+    if !variables.contains_key(STATE_NAMES_VARIABLE) {
+        variables.insert(
+            STATE_NAMES_VARIABLE.to_string(),
+            json!(config.tracker.active_states),
+        );
+    }
+    Ok(Value::Object(variables))
+}
+
+fn query_nodes<'a>(
+    payload: &'a Value,
+    definition: &LinearQueryDefinition,
+) -> Result<&'a Vec<Value>, SymphonyError> {
+    payload
+        .pointer(definition.nodes_pointer)
+        .and_then(Value::as_array)
+        .ok_or(SymphonyError::LinearUnknownPayload)
+}
+
+fn query_page_info<'a>(
+    payload: &'a Value,
+    definition: &LinearQueryDefinition,
+) -> Result<&'a Value, SymphonyError> {
+    let pointer = definition
+        .page_info_pointer
+        .ok_or(SymphonyError::LinearUnknownPayload)?;
+    payload
+        .pointer(pointer)
         .ok_or(SymphonyError::LinearUnknownPayload)
 }
 
@@ -517,6 +619,88 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn project_state_variables_merges_project_slug_and_default_active_states() {
+        let config = test_config("http://127.0.0.1:9".to_string());
+        let variables = project_state_variables(&config, json!({ "after": "cursor-1" })).unwrap();
+
+        assert_eq!(variables["projectSlug"], Value::from("proj"));
+        assert_eq!(variables["stateNames"], json!(["Todo", "In Progress"]));
+        assert_eq!(variables["after"], Value::from("cursor-1"));
+    }
+
+    #[test]
+    fn query_page_info_uses_definition_pointer() {
+        let payload = json!({
+            "data": {
+                "issues": {
+                    "pageInfo": { "hasNextPage": true, "endCursor": "cursor-1" }
+                }
+            }
+        });
+
+        let page_info = query_page_info(&payload, &CANDIDATE_ISSUES_QUERY).unwrap();
+        assert_eq!(page_info["hasNextPage"], Value::Bool(true));
+        assert_eq!(page_info["endCursor"], Value::from("cursor-1"));
+    }
+
+    #[test]
+    fn normalize_labels_and_blockers_follow_pointer_rules() {
+        let node = candidate_node("1", "SYM-1", "2026-03-15T09:00:00Z", "blocks");
+
+        assert_eq!(normalize_labels(&node), vec!["bug", "backend"]);
+        assert_eq!(
+            normalize_blockers(&node),
+            vec![BlockerRef {
+                id: Some("blocker-1".to_string()),
+                identifier: Some("SYM-B".to_string()),
+                state: Some("In Progress".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn issue_field_helpers_distinguish_required_and_optional_values() {
+        let node = candidate_node("1", "SYM-1", "2026-03-15T09:00:00Z", "blocks");
+
+        assert_eq!(
+            required_issue_str(&node, IssueField::Key("identifier")).unwrap(),
+            "SYM-1"
+        );
+        assert_eq!(
+            optional_issue_str(&node, IssueField::Pointer(ISSUE_BRANCH_POINTER)),
+            Some("feat/SYM-1")
+        );
+        assert!(matches!(
+            required_issue_str(&json!({}), IssueField::Key("identifier")),
+            Err(SymphonyError::LinearUnknownPayload)
+        ));
+    }
+
+    #[test]
+    fn issue_state_record_projects_id_and_state_name() {
+        let node = json!({
+            "id": "issue-1",
+            "state": { "name": "Todo" }
+        });
+
+        let record = issue_state_record(&node).expect("record should project");
+        assert_eq!(record.issue_id, "issue-1");
+        assert_eq!(record.state_name, "Todo");
+        assert!(issue_state_record(&json!({ "id": "issue-1" })).is_none());
+    }
+
+    #[test]
+    fn normalize_issue_uses_declared_issue_field_constants() {
+        let node = candidate_node("1", "SYM-1", "2026-03-15T09:00:00Z", "blocks");
+        let issue = LinearTracker::normalize_issue(&node).expect("issue should normalize");
+
+        assert_eq!(issue.id, "1");
+        assert_eq!(issue.identifier, "SYM-1");
+        assert_eq!(issue.title, "Title SYM-1");
+        assert_eq!(issue.url.as_deref(), Some("https://example.test/SYM-1"));
     }
 
     #[tokio::test]

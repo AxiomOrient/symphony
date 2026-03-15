@@ -16,12 +16,14 @@ use crate::{
         issue::Issue,
         rules::{
             allowed_for_state, available_global_slots, is_active_state, is_blocked,
-            is_terminal_state, retry_entry_due, sanitize_workspace_key, sort_candidates,
+            is_terminal_state, monotonic_now_ms, retry_entry_due, sanitize_workspace_key,
+            sort_candidates,
         },
         state::{LiveSession, OrchestratorState, RunningEntry},
     },
 };
 
+const RETRY_CONTINUATION_AFTER_NORMAL_EXIT: &str = "continuation retry after normal exit";
 const RETRY_NO_AVAILABLE_SLOTS: &str = "no available orchestrator slots";
 
 #[derive(Clone)]
@@ -45,6 +47,18 @@ where
 #[derive(Debug, Clone, Copy)]
 struct StopRequest {
     cleanup_workspace: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StopPlan {
+    cleanup_workspace: bool,
+    reason: StopReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    TrackerStateIneligible,
+    MissingFromStateRefresh,
 }
 
 impl<W, T, S, A> Orchestrator<W, T, S, A>
@@ -189,50 +203,19 @@ where
             return;
         }
 
-        let running_by_state: HashMap<String, usize> = {
-            let state = self.state.lock().await;
-            state
-                .running
-                .values()
-                .fold(HashMap::new(), |mut map, entry| {
-                    *map.entry(entry.issue_state.to_lowercase()).or_insert(0) += 1;
-                    map
-                })
-        };
-
         for issue in sorted {
-            if !is_active_state(&loaded.config, &issue.state)
-                || is_terminal_state(&loaded.config, &issue.state)
-            {
-                continue;
-            }
-
-            if is_blocked(&issue, &loaded.config) {
-                continue;
-            }
-
-            let claimed = {
+            let should_spawn = {
                 let mut state = self.state.lock().await;
-                if state.claimed.contains(&issue.id) {
-                    false
-                } else {
-                    let slots = available_global_slots(
-                        state.running.len(),
-                        loaded.config.agent.max_concurrent_agents,
-                    );
-                    let in_state = *running_by_state
-                        .get(&issue.state.to_lowercase())
-                        .unwrap_or(&0usize);
-                    if slots > 0 && allowed_for_state(&loaded.config, in_state, &issue.state) {
-                        state.claimed.insert(issue.id.clone());
+                match dispatch_decision(&state, &loaded.config, &issue) {
+                    DispatchDecision::Claim(issue_id) => {
+                        state.claimed.insert(issue_id);
                         true
-                    } else {
-                        false
                     }
+                    DispatchDecision::Skip => false,
                 }
             };
 
-            if !claimed {
+            if !should_spawn {
                 continue;
             }
 
@@ -266,8 +249,7 @@ where
                         &mut state,
                         &loaded.config,
                         &issue,
-                        attempt.unwrap_or(0) + 1,
-                        Some(error.to_string()),
+                        retry_on_failure(attempt, &error),
                     );
                     let mut controls = run_controls.lock().await;
                     controls.remove(&issue_id);
@@ -299,8 +281,7 @@ where
                     &mut state,
                     &loaded.config,
                     &issue,
-                    attempt.unwrap_or(0) + 1,
-                    Some(error.to_string()),
+                    retry_on_failure(attempt, &error),
                 );
                 let mut controls = run_controls.lock().await;
                 controls.remove(&issue_id);
@@ -388,44 +369,31 @@ where
                 controls.remove(&issue.id);
             }
 
-            let cleanup_workspace = {
+            let cleanup_plan = {
                 let mut state = state.lock().await;
                 state.running.remove(&issue.id);
                 state.claimed.remove(&issue.id);
-                match (run_result, stop_request) {
-                    (_, Some(stop_request)) => stop_request.cleanup_workspace,
-                    (Ok(_), None) => {
-                        state.completed.insert(issue.id.clone());
-                        schedule_retry(
-                            &mut state,
-                            &loaded.config,
-                            &issue,
-                            1,
-                            Some("continuation retry after normal exit".to_string()),
-                        );
-                        false
+                match completion_decision(&run_result, stop_request, attempt) {
+                    AttemptCompletion::Stop { cleanup_workspace } => {
+                        cleanup_workspace.then(|| WorkspaceCleanupPlan {
+                            issue_identifier: issue.identifier.clone(),
+                            reason: WorkspaceCleanupReason::StopRequest,
+                        })
                     }
-                    (Err(error), None) => {
-                        error!(issue_id=%issue.id, issue_identifier=%issue.identifier, error=%error, "attempt failed");
-                        schedule_retry(
-                            &mut state,
-                            &loaded.config,
-                            &issue,
-                            attempt.unwrap_or(0) + 1,
-                            Some(error.to_string()),
-                        );
-                        false
+                    AttemptCompletion::Continue(retry) => {
+                        if let Err(ref run_error) = run_result {
+                            error!(issue_id=%issue.id, issue_identifier=%issue.identifier, error=%run_error, "attempt failed");
+                        } else {
+                            state.completed.insert(issue.id.clone());
+                        }
+                        schedule_retry(&mut state, &loaded.config, &issue, retry);
+                        None
                     }
                 }
             };
 
-            if cleanup_workspace {
-                if let Err(error) = workspaces
-                    .remove_if_exists(&loaded.config, &issue.identifier)
-                    .await
-                {
-                    warn!(issue_identifier=%issue.identifier, error=%error, "workspace cleanup after stop request failed");
-                }
+            if let Some(cleanup_plan) = cleanup_plan {
+                execute_workspace_cleanup(&workspaces, &loaded.config, cleanup_plan).await;
             }
         });
     }
@@ -471,31 +439,20 @@ where
         };
 
         for (issue_id, issue_identifier, session_id) in running_entries {
-            match by_id.get(&issue_id) {
-                Some(tracker_state)
-                    if !is_active_state(&loaded.config, tracker_state)
-                        || is_terminal_state(&loaded.config, tracker_state) =>
-                {
-                    let cleanup_workspace = is_terminal_state(&loaded.config, tracker_state);
+            let tracker_state = by_id.get(&issue_id).map(String::as_str);
+            match reconcile_decision(&loaded.config, tracker_state) {
+                ReconcileDecision::Stop(stop_plan) => {
                     info!(
                         issue_id=%issue_id,
                         issue_identifier=%issue_identifier,
                         session_id=%session_id,
-                        tracker_state=%tracker_state,
-                        "run made ineligible during reconciliation; requesting stop"
+                        tracker_state=?tracker_state,
+                        "{}",
+                        stop_plan.reason.log_message()
                     );
-                    self.request_stop(&issue_id, cleanup_workspace).await;
+                    self.request_stop(&issue_id, stop_plan).await;
                 }
-                None => {
-                    info!(
-                        issue_id=%issue_id,
-                        issue_identifier=%issue_identifier,
-                        session_id=%session_id,
-                        "running issue missing from reconciliation state refresh; requesting stop"
-                    );
-                    self.request_stop(&issue_id, false).await;
-                }
-                Some(_) => {}
+                ReconcileDecision::KeepRunning => {}
             }
         }
     }
@@ -506,14 +463,14 @@ where
             None => return,
         };
 
-        let now = Utc::now().timestamp_millis();
+        let now = monotonic_now_ms();
         let due_ids: Vec<String> = {
             let state = self.state.lock().await;
             state
                 .retry_attempts
                 .iter()
                 .filter_map(|(issue_id, retry)| {
-                    (retry.due_at_epoch_ms <= now).then_some(issue_id.clone())
+                    (retry.due_at_ms <= now).then_some(issue_id.clone())
                 })
                 .collect()
         };
@@ -569,7 +526,7 @@ where
                             &issue_id,
                             &retry,
                         );
-                        apply_due_retry_decision(&mut state, &loaded.config, &issue_id, decision)
+                        apply_due_retry_decision(&mut state, &loaded.config, decision)
                     }
                 }
             };
@@ -578,24 +535,23 @@ where
                     self.spawn_attempt(loaded.clone(), *issue, Some(attempt))
                         .await;
                 }
-                Some(RetryAction::CleanupWorkspace(identifier)) => {
-                    if let Err(error) = self
-                        .workspaces
-                        .remove_if_exists(&loaded.config, &identifier)
-                        .await
-                    {
-                        warn!(issue_identifier=%identifier, error=%error, "workspace cleanup after retry release failed");
-                    }
+                Some(RetryAction::CleanupWorkspace(cleanup_plan)) => {
+                    execute_workspace_cleanup(&self.workspaces, &loaded.config, cleanup_plan).await;
                 }
                 None => {}
             }
         }
     }
 
-    async fn request_stop(&self, issue_id: &str, cleanup_workspace: bool) {
+    async fn request_stop(&self, issue_id: &str, stop_plan: StopPlan) {
         {
             let mut stops = self.stop_requests.lock().await;
-            stops.insert(issue_id.to_string(), StopRequest { cleanup_workspace });
+            stops.insert(
+                issue_id.to_string(),
+                StopRequest {
+                    cleanup_workspace: stop_plan.cleanup_workspace,
+                },
+            );
         }
 
         let controls = self.run_controls.lock().await;
@@ -605,9 +561,54 @@ where
     }
 }
 
+#[derive(Debug)]
 enum RetryAction {
     Dispatch(Box<Issue>, u32),
-    CleanupWorkspace(String),
+    CleanupWorkspace(WorkspaceCleanupPlan),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceCleanupPlan {
+    issue_identifier: String,
+    reason: WorkspaceCleanupReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceCleanupReason {
+    StopRequest,
+    RetryRelease,
+    PreRunStop,
+}
+
+#[derive(Debug, Clone)]
+enum DispatchDecision {
+    Skip,
+    Claim(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileDecision {
+    KeepRunning,
+    Stop(StopPlan),
+}
+
+#[derive(Debug, Clone)]
+enum AttemptCompletion {
+    Stop { cleanup_workspace: bool },
+    Continue(ScheduledRetry),
+}
+
+#[derive(Debug, Clone)]
+struct ScheduledRetry {
+    attempt: u32,
+    reason: RetryReason,
+}
+
+#[derive(Debug, Clone)]
+enum RetryReason {
+    ContinuationAfterNormalExit,
+    NoAvailableSlots,
+    Failure(String),
 }
 
 #[derive(Debug)]
@@ -618,10 +619,10 @@ enum DueRetryDecision {
     },
     Reschedule {
         issue: Issue,
-        attempt: u32,
-        error: String,
+        retry: ScheduledRetry,
     },
     ReleaseClaim {
+        issue_id: String,
         cleanup_identifier: Option<String>,
     },
 }
@@ -647,12 +648,25 @@ fn apply_event(state: &mut OrchestratorState, issue_id: &str, event: AgentEvent)
             running.session.turn_count += 1;
         }
         if let Some(usage) = event.usage {
+            let input_delta = usage
+                .input_tokens
+                .saturating_sub(running.session.last_reported_input_tokens);
+            let output_delta = usage
+                .output_tokens
+                .saturating_sub(running.session.last_reported_output_tokens);
+            let total_delta = usage
+                .total_tokens
+                .saturating_sub(running.session.last_reported_total_tokens);
+
+            running.session.last_reported_input_tokens = usage.input_tokens;
+            running.session.last_reported_output_tokens = usage.output_tokens;
+            running.session.last_reported_total_tokens = usage.total_tokens;
             running.session.codex_input_tokens = usage.input_tokens;
             running.session.codex_output_tokens = usage.output_tokens;
             running.session.codex_total_tokens = usage.total_tokens;
-            state.codex_totals.input_tokens += usage.input_tokens;
-            state.codex_totals.output_tokens += usage.output_tokens;
-            state.codex_totals.total_tokens += usage.total_tokens;
+            state.codex_totals.input_tokens += input_delta;
+            state.codex_totals.output_tokens += output_delta;
+            state.codex_totals.total_tokens += total_delta;
         }
         if !event.rate_limits.is_empty() {
             state.codex_rate_limits = event.rate_limits;
@@ -660,24 +674,56 @@ fn apply_event(state: &mut OrchestratorState, issue_id: &str, event: AgentEvent)
     }
 }
 
+fn dispatch_decision(
+    state: &OrchestratorState,
+    config: &ServiceConfig,
+    issue: &Issue,
+) -> DispatchDecision {
+    if !is_active_state(config, &issue.state) || is_terminal_state(config, &issue.state) {
+        return DispatchDecision::Skip;
+    }
+    if is_blocked(issue, config) || state.claimed.contains(&issue.id) {
+        return DispatchDecision::Skip;
+    }
+
+    let slots = available_global_slots(state.running.len(), config.agent.max_concurrent_agents);
+    let running_in_state = state
+        .running
+        .values()
+        .filter(|entry| entry.issue_state.eq_ignore_ascii_case(&issue.state))
+        .count();
+
+    if slots > 0 && allowed_for_state(config, running_in_state, &issue.state) {
+        DispatchDecision::Claim(issue.id.clone())
+    } else {
+        DispatchDecision::Skip
+    }
+}
+
 fn schedule_retry(
     state: &mut OrchestratorState,
     config: &ServiceConfig,
     issue: &Issue,
-    attempt: u32,
-    error: Option<String>,
+    retry: ScheduledRetry,
 ) {
-    let now = Utc::now().timestamp_millis();
+    let now = monotonic_now_ms();
     let entry = retry_entry_due(
         now,
         &issue.id,
         &issue.identifier,
-        attempt,
-        error,
+        retry.attempt,
+        Some(retry.reason.message()),
         config.agent.max_retry_backoff_ms,
     );
     state.retry_attempts.insert(issue.id.clone(), entry);
     state.claimed.insert(issue.id.clone());
+}
+
+fn retry_on_failure(attempt: Option<u32>, error: impl ToString) -> ScheduledRetry {
+    ScheduledRetry {
+        attempt: attempt.unwrap_or(0) + 1,
+        reason: RetryReason::Failure(error.to_string()),
+    }
 }
 
 fn due_retry_decision(
@@ -706,12 +752,15 @@ fn due_retry_decision(
             } else {
                 DueRetryDecision::Reschedule {
                     issue,
-                    attempt: retry.attempt + 1,
-                    error: RETRY_NO_AVAILABLE_SLOTS.to_string(),
+                    retry: ScheduledRetry {
+                        attempt: retry.attempt + 1,
+                        reason: RetryReason::NoAvailableSlots,
+                    },
                 }
             }
         }
         None => DueRetryDecision::ReleaseClaim {
+            issue_id: issue_id.to_string(),
             cleanup_identifier: missing_states
                 .get(issue_id)
                 .filter(|state| is_terminal_state(config, state))
@@ -720,10 +769,75 @@ fn due_retry_decision(
     }
 }
 
+fn reconcile_decision(config: &ServiceConfig, tracker_state: Option<&str>) -> ReconcileDecision {
+    match tracker_state {
+        Some(state) if is_active_state(config, state) && !is_terminal_state(config, state) => {
+            ReconcileDecision::KeepRunning
+        }
+        Some(state) => ReconcileDecision::Stop(StopPlan {
+            cleanup_workspace: is_terminal_state(config, state),
+            reason: StopReason::TrackerStateIneligible,
+        }),
+        None => ReconcileDecision::Stop(StopPlan {
+            cleanup_workspace: false,
+            reason: StopReason::MissingFromStateRefresh,
+        }),
+    }
+}
+
+fn completion_decision(
+    run_result: &Result<(), SymphonyError>,
+    stop_request: Option<StopRequest>,
+    attempt: Option<u32>,
+) -> AttemptCompletion {
+    match (run_result, stop_request) {
+        (_, Some(stop_request)) => AttemptCompletion::Stop {
+            cleanup_workspace: stop_request.cleanup_workspace,
+        },
+        (Ok(_), None) => AttemptCompletion::Continue(ScheduledRetry {
+            attempt: 1,
+            reason: RetryReason::ContinuationAfterNormalExit,
+        }),
+        (Err(error), None) => AttemptCompletion::Continue(retry_on_failure(attempt, error)),
+    }
+}
+
+impl RetryReason {
+    fn message(&self) -> String {
+        match self {
+            Self::ContinuationAfterNormalExit => RETRY_CONTINUATION_AFTER_NORMAL_EXIT.to_string(),
+            Self::NoAvailableSlots => RETRY_NO_AVAILABLE_SLOTS.to_string(),
+            Self::Failure(message) => message.clone(),
+        }
+    }
+}
+
+impl StopReason {
+    fn log_message(&self) -> &'static str {
+        match self {
+            Self::TrackerStateIneligible => {
+                "run made ineligible during reconciliation; requesting stop"
+            }
+            Self::MissingFromStateRefresh => {
+                "running issue missing from reconciliation state refresh; requesting stop"
+            }
+        }
+    }
+}
+
+impl WorkspaceCleanupReason {
+    fn log_message(&self) -> &'static str {
+        match self {
+            Self::StopRequest => "workspace cleanup after stop request failed",
+            Self::RetryRelease => "workspace cleanup after retry release failed",
+            Self::PreRunStop => "workspace cleanup after pre-run stop failed",
+        }
+    }
+}
+
 fn apply_due_retry_decision(
     state: &mut OrchestratorState,
     config: &ServiceConfig,
-    issue_id: &str,
     decision: DueRetryDecision,
 ) -> Option<RetryAction> {
     match decision {
@@ -731,18 +845,42 @@ fn apply_due_retry_decision(
             state.claimed.insert(issue.id.clone());
             Some(RetryAction::Dispatch(Box::new(issue), attempt))
         }
-        DueRetryDecision::Reschedule {
-            issue,
-            attempt,
-            error,
-        } => {
-            schedule_retry(state, config, &issue, attempt, Some(error));
+        DueRetryDecision::Reschedule { issue, retry } => {
+            schedule_retry(state, config, &issue, retry);
             None
         }
-        DueRetryDecision::ReleaseClaim { cleanup_identifier } => {
-            state.claimed.remove(issue_id);
-            cleanup_identifier.map(RetryAction::CleanupWorkspace)
+        DueRetryDecision::ReleaseClaim {
+            issue_id,
+            cleanup_identifier,
+        } => {
+            state.claimed.remove(&issue_id);
+            cleanup_identifier.map(|issue_identifier| {
+                RetryAction::CleanupWorkspace(WorkspaceCleanupPlan {
+                    issue_identifier,
+                    reason: WorkspaceCleanupReason::RetryRelease,
+                })
+            })
         }
+    }
+}
+
+async fn execute_workspace_cleanup<S>(
+    workspaces: &Arc<S>,
+    config: &ServiceConfig,
+    cleanup_plan: WorkspaceCleanupPlan,
+) where
+    S: WorkspaceStore + 'static,
+{
+    if let Err(error) = workspaces
+        .remove_if_exists(config, &cleanup_plan.issue_identifier)
+        .await
+    {
+        warn!(
+            issue_identifier=%cleanup_plan.issue_identifier,
+            error=%error,
+            "{}",
+            cleanup_plan.reason.log_message()
+        );
     }
 }
 
@@ -773,13 +911,21 @@ async fn finalize_stop_request<S>(
         locked_state.claimed.remove(issue_id);
     }
 
-    if stop_request
-        .map(|request| request.cleanup_workspace)
-        .unwrap_or(false)
-    {
-        if let Err(error) = workspaces.remove_if_exists(config, issue_identifier).await {
-            warn!(issue_identifier=%issue_identifier, error=%error, "workspace cleanup after pre-run stop failed");
+    if matches!(
+        completion_decision(&Ok(()), stop_request, None),
+        AttemptCompletion::Stop {
+            cleanup_workspace: true
         }
+    ) {
+        execute_workspace_cleanup(
+            workspaces,
+            config,
+            WorkspaceCleanupPlan {
+                issue_identifier: issue_identifier.to_string(),
+                reason: WorkspaceCleanupReason::PreRunStop,
+            },
+        )
+        .await;
     }
 }
 
@@ -1145,14 +1291,13 @@ mod tests {
             state.claimed.insert("issue-1".to_string());
             state.retry_attempts.insert(
                 "issue-1".to_string(),
-                retry_entry_due(
-                    Utc::now().timestamp_millis() - 5_000,
-                    "issue-1",
-                    "SYM-1",
-                    2,
-                    Some("boom".to_string()),
-                    loaded.config.agent.max_retry_backoff_ms,
-                ),
+                crate::domain::state::RetryEntry {
+                    issue_id: "issue-1".to_string(),
+                    identifier: "SYM-1".to_string(),
+                    attempt: 2,
+                    due_at_ms: 0,
+                    error: Some("boom".to_string()),
+                },
             );
         }
 
@@ -1428,7 +1573,7 @@ mod tests {
         let config = test_config(&root);
         let issue = test_issue("Todo");
         let retry = retry_entry_due(
-            Utc::now().timestamp_millis(),
+            monotonic_now_ms(),
             &issue.id,
             &issue.identifier,
             2,
@@ -1473,12 +1618,11 @@ mod tests {
         match decision {
             DueRetryDecision::Reschedule {
                 issue: scheduled_issue,
-                attempt,
-                error,
+                retry,
             } => {
                 assert_eq!(scheduled_issue.id, issue.id);
-                assert_eq!(attempt, 3);
-                assert_eq!(error, RETRY_NO_AVAILABLE_SLOTS);
+                assert_eq!(retry.attempt, 3);
+                assert_eq!(retry.reason.message(), RETRY_NO_AVAILABLE_SLOTS);
             }
             other => panic!("unexpected decision: {other:?}"),
         }
@@ -1492,7 +1636,7 @@ mod tests {
         ));
         let config = test_config(&root);
         let retry = retry_entry_due(
-            Utc::now().timestamp_millis(),
+            monotonic_now_ms(),
             "issue-1",
             "SYM-1",
             2,
@@ -1512,8 +1656,228 @@ mod tests {
         assert!(matches!(
             decision,
             DueRetryDecision::ReleaseClaim {
-                cleanup_identifier: Some(ref identifier)
+                cleanup_identifier: Some(ref identifier), ..
             } if identifier == "SYM-1"
+        ));
+    }
+
+    #[test]
+    fn apply_due_retry_decision_emits_cleanup_plan_with_reason() {
+        let root = std::env::temp_dir().join(format!(
+            "symphony-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let config = test_config(&root);
+        let mut state = OrchestratorState::new(30_000, 1);
+        state.claimed.insert("issue-1".to_string());
+
+        let action = apply_due_retry_decision(
+            &mut state,
+            &config,
+            DueRetryDecision::ReleaseClaim {
+                issue_id: "issue-1".to_string(),
+                cleanup_identifier: Some("SYM-1".to_string()),
+            },
+        );
+
+        assert!(!state.claimed.contains("issue-1"));
+        assert!(matches!(
+            action,
+            Some(RetryAction::CleanupWorkspace(WorkspaceCleanupPlan {
+                issue_identifier,
+                reason: WorkspaceCleanupReason::RetryRelease,
+            })) if issue_identifier == "SYM-1"
+        ));
+    }
+
+    #[test]
+    fn workspace_cleanup_reason_maps_log_messages() {
+        assert_eq!(
+            WorkspaceCleanupReason::StopRequest.log_message(),
+            "workspace cleanup after stop request failed"
+        );
+        assert_eq!(
+            WorkspaceCleanupReason::RetryRelease.log_message(),
+            "workspace cleanup after retry release failed"
+        );
+        assert_eq!(
+            WorkspaceCleanupReason::PreRunStop.log_message(),
+            "workspace cleanup after pre-run stop failed"
+        );
+    }
+
+    #[test]
+    fn apply_event_accumulates_usage_as_deltas_for_cumulative_reports() {
+        let mut state = OrchestratorState::new(30_000, 1);
+        state.running.insert(
+            "issue-1".to_string(),
+            RunningEntry {
+                issue_id: "issue-1".to_string(),
+                issue_identifier: "SYM-1".to_string(),
+                issue_state: "Todo".to_string(),
+                attempt: None,
+                workspace_path: "/tmp/SYM-1".to_string(),
+                started_at: Utc::now(),
+                session: LiveSession::default(),
+            },
+        );
+
+        apply_event(
+            &mut state,
+            "issue-1",
+            AgentEvent {
+                event: "turn/progress".to_string(),
+                timestamp: Utc::now(),
+                codex_app_server_pid: None,
+                usage: Some(crate::domain::event::Usage {
+                    input_tokens: 10,
+                    output_tokens: 20,
+                    total_tokens: 30,
+                }),
+                session_id: None,
+                thread_id: None,
+                turn_id: None,
+                message: None,
+                payload: None,
+                rate_limits: Vec::new(),
+            },
+        );
+
+        apply_event(
+            &mut state,
+            "issue-1",
+            AgentEvent {
+                event: "turn/progress".to_string(),
+                timestamp: Utc::now(),
+                codex_app_server_pid: None,
+                usage: Some(crate::domain::event::Usage {
+                    input_tokens: 15,
+                    output_tokens: 25,
+                    total_tokens: 40,
+                }),
+                session_id: None,
+                thread_id: None,
+                turn_id: None,
+                message: None,
+                payload: None,
+                rate_limits: Vec::new(),
+            },
+        );
+
+        let running = state.running.get("issue-1").unwrap();
+        assert_eq!(running.session.codex_input_tokens, 15);
+        assert_eq!(running.session.codex_output_tokens, 25);
+        assert_eq!(running.session.codex_total_tokens, 40);
+        assert_eq!(state.codex_totals.input_tokens, 15);
+        assert_eq!(state.codex_totals.output_tokens, 25);
+        assert_eq!(state.codex_totals.total_tokens, 40);
+    }
+
+    #[test]
+    fn dispatch_decision_claims_dispatchable_issue() {
+        let root = std::env::temp_dir().join(format!(
+            "symphony-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let config = test_config(&root);
+        let issue = test_issue("Todo");
+
+        let decision = dispatch_decision(&OrchestratorState::new(30_000, 1), &config, &issue);
+
+        assert!(matches!(decision, DispatchDecision::Claim(ref issue_id) if issue_id == "issue-1"));
+    }
+
+    #[test]
+    fn dispatch_decision_skips_blocked_or_claimed_issue() {
+        let root = std::env::temp_dir().join(format!(
+            "symphony-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let config = test_config(&root);
+        let blocked_issue = Issue {
+            blocked_by: vec![crate::domain::issue::BlockerRef {
+                id: Some("blocker-1".to_string()),
+                identifier: Some("SYM-2".to_string()),
+                state: Some("Todo".to_string()),
+            }],
+            ..test_issue("Todo")
+        };
+        let mut state = OrchestratorState::new(30_000, 1);
+        state.claimed.insert("issue-1".to_string());
+
+        assert!(matches!(
+            dispatch_decision(&OrchestratorState::new(30_000, 1), &config, &blocked_issue),
+            DispatchDecision::Skip
+        ));
+        assert!(matches!(
+            dispatch_decision(&state, &config, &test_issue("Todo")),
+            DispatchDecision::Skip
+        ));
+    }
+
+    #[test]
+    fn reconcile_decision_distinguishes_keep_stop_and_cleanup() {
+        let root = std::env::temp_dir().join(format!(
+            "symphony-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let config = test_config(&root);
+
+        assert_eq!(
+            reconcile_decision(&config, Some("Todo")),
+            ReconcileDecision::KeepRunning
+        );
+        assert_eq!(
+            reconcile_decision(&config, Some("Done")),
+            ReconcileDecision::Stop(StopPlan {
+                cleanup_workspace: true,
+                reason: StopReason::TrackerStateIneligible
+            })
+        );
+        assert_eq!(
+            reconcile_decision(&config, None),
+            ReconcileDecision::Stop(StopPlan {
+                cleanup_workspace: false,
+                reason: StopReason::MissingFromStateRefresh
+            })
+        );
+    }
+
+    #[test]
+    fn completion_decision_maps_stop_success_and_retry_paths() {
+        assert!(matches!(
+            completion_decision(
+                &Ok(()),
+                Some(StopRequest {
+                    cleanup_workspace: true
+                }),
+                Some(3)
+            ),
+            AttemptCompletion::Stop {
+                cleanup_workspace: true
+            }
+        ));
+
+        assert!(matches!(
+            completion_decision(&Ok(()), None, Some(3)),
+            AttemptCompletion::Continue(ScheduledRetry {
+                attempt: 1,
+                reason: RetryReason::ContinuationAfterNormalExit
+            })
+        ));
+
+        assert!(matches!(
+            completion_decision(
+                &Err(SymphonyError::Internal {
+                    message: "boom".to_string()
+                }),
+                None,
+                Some(3)
+            ),
+            AttemptCompletion::Continue(ScheduledRetry {
+                attempt: 4,
+                reason: RetryReason::Failure(_)
+            })
         ));
     }
 }

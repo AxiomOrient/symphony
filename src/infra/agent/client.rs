@@ -302,6 +302,55 @@ enum RuntimeMessageOutcome {
     TurnCancelled,
 }
 
+enum RuntimeMessageDecision {
+    Respond(Value),
+    DynamicToolCall {
+        tool_name: String,
+        request_id: Value,
+        arguments: Value,
+    },
+    OperatorInputRequired,
+    Outcome(RuntimeMessageOutcome),
+}
+
+#[derive(Clone, Copy)]
+enum AutomaticResponseKind {
+    Approval(bool),
+    ApprovalDecision(&'static str),
+    ToolUserInput(&'static str),
+}
+
+const APPROVAL_ACCEPT_FOR_SESSION: &str = "acceptForSession";
+const APPROVAL_APPROVED_FOR_SESSION: &str = "approved_for_session";
+const NON_INTERACTIVE_USER_INPUT_RESPONSE: &str =
+    "This is a non-interactive session. Operator input is unavailable.";
+const AUTOMATIC_RESPONSE_RULES: &[(&str, AutomaticResponseKind)] = &[
+    (
+        "item/approval/request",
+        AutomaticResponseKind::Approval(true),
+    ),
+    (
+        "item/commandExecution/requestApproval",
+        AutomaticResponseKind::ApprovalDecision(APPROVAL_ACCEPT_FOR_SESSION),
+    ),
+    (
+        "item/fileChange/requestApproval",
+        AutomaticResponseKind::ApprovalDecision(APPROVAL_ACCEPT_FOR_SESSION),
+    ),
+    (
+        "execCommandApproval",
+        AutomaticResponseKind::ApprovalDecision(APPROVAL_APPROVED_FOR_SESSION),
+    ),
+    (
+        "applyPatchApproval",
+        AutomaticResponseKind::ApprovalDecision(APPROVAL_APPROVED_FOR_SESSION),
+    ),
+    (
+        "item/tool/requestUserInput",
+        AutomaticResponseKind::ToolUserInput(NON_INTERACTIVE_USER_INPUT_RESPONSE),
+    ),
+];
+
 fn build_turn_prompt(
     workflow: &WorkflowDefinition,
     issue: &Issue,
@@ -412,10 +461,6 @@ where
         )
         .await?;
 
-        if requires_user_input(&parsed) {
-            return Err(SymphonyError::TurnInputRequired);
-        }
-
         if is_turn_failed(&parsed) {
             return Err(SymphonyError::TurnFailed {
                 message: parsed.to_string(),
@@ -446,86 +491,92 @@ async fn process_runtime_message<F>(
 where
     F: FnMut(AgentEvent) + Send,
 {
-    let event = {
-        let mut e = summarize_protocol_message(parsed);
-        e.codex_app_server_pid = pid;
-        if e.session_id.is_none() && !thread_id.is_empty() && !turn_id.is_empty() {
-            e.session_id = Some(format!("{thread_id}-{turn_id}"));
+    on_event(build_runtime_event(parsed, thread_id, turn_id, pid));
+
+    match classify_runtime_message(parsed) {
+        RuntimeMessageDecision::Respond(response) => {
+            send_json(stdin, &response).await?;
+            Ok(RuntimeMessageOutcome::Continue)
         }
-        if e.thread_id.is_none() && !thread_id.is_empty() {
-            e.thread_id = Some(thread_id.to_string());
+        RuntimeMessageDecision::DynamicToolCall {
+            tool_name,
+            request_id,
+            arguments,
+        } => {
+            let result = dynamic_tool::execute(&tool_name, arguments, config).await;
+            let response = tool_result_response(request_id, result);
+            send_json(stdin, &response).await?;
+            Ok(RuntimeMessageOutcome::Continue)
         }
-        if e.turn_id.is_none() && !turn_id.is_empty() {
-            e.turn_id = Some(turn_id.to_string());
-        }
-        e
-    };
-    on_event(event);
+        RuntimeMessageDecision::OperatorInputRequired => Err(SymphonyError::TurnInputRequired),
+        RuntimeMessageDecision::Outcome(outcome) => Ok(outcome),
+    }
+}
+
+fn build_runtime_event(
+    parsed: &Value,
+    thread_id: &str,
+    turn_id: &str,
+    pid: Option<u32>,
+) -> AgentEvent {
+    let mut event = summarize_protocol_message(parsed);
+    event.codex_app_server_pid = pid;
+    if event.session_id.is_none() && !thread_id.is_empty() && !turn_id.is_empty() {
+        event.session_id = Some(format!("{thread_id}-{turn_id}"));
+    }
+    if event.thread_id.is_none() && !thread_id.is_empty() {
+        event.thread_id = Some(thread_id.to_string());
+    }
+    if event.turn_id.is_none() && !turn_id.is_empty() {
+        event.turn_id = Some(turn_id.to_string());
+    }
+    event
+}
+
+fn classify_runtime_message(parsed: &Value) -> RuntimeMessageDecision {
+    if let Some((tool_name, request_id, arguments)) = dynamic_tool_call(parsed) {
+        return RuntimeMessageDecision::DynamicToolCall {
+            tool_name,
+            request_id,
+            arguments,
+        };
+    }
+
+    let request_id = parsed.get("id").cloned().unwrap_or(Value::Null);
+    if let Some(response) =
+        automatic_runtime_response(parsed.get("method").and_then(Value::as_str), request_id)
+    {
+        return RuntimeMessageDecision::Respond(response);
+    }
 
     if requires_user_input(parsed) {
-        return Err(SymphonyError::TurnInputRequired);
+        return RuntimeMessageDecision::OperatorInputRequired;
     }
-
-    if let Some((tool_name, request_id, _args)) = dynamic_tool_call(parsed) {
-        let result = dynamic_tool::execute(
-            &tool_name,
-            parsed
-                .pointer("/params/arguments")
-                .cloned()
-                .unwrap_or(Value::Null),
-            config,
-        )
-        .await;
-        let response = tool_result_response(request_id, result);
-        send_json(stdin, &response).await?;
-        return Ok(RuntimeMessageOutcome::Continue);
-    }
-
-    match parsed.get("method").and_then(Value::as_str) {
-        Some("item/approval/request") => {
-            let response =
-                approval_response(parsed.get("id").cloned().unwrap_or(Value::Null), true);
-            send_json(stdin, &response).await?;
-            return Ok(RuntimeMessageOutcome::Continue);
-        }
-        Some("item/commandExecution/requestApproval") | Some("item/fileChange/requestApproval") => {
-            let response = approval_decision_response(
-                parsed.get("id").cloned().unwrap_or(Value::Null),
-                "acceptForSession",
-            );
-            send_json(stdin, &response).await?;
-            return Ok(RuntimeMessageOutcome::Continue);
-        }
-        Some("execCommandApproval") | Some("applyPatchApproval") => {
-            let response = approval_decision_response(
-                parsed.get("id").cloned().unwrap_or(Value::Null),
-                "approved_for_session",
-            );
-            send_json(stdin, &response).await?;
-            return Ok(RuntimeMessageOutcome::Continue);
-        }
-        Some("item/tool/requestUserInput") => {
-            let response = tool_user_input_response(
-                parsed.get("id").cloned().unwrap_or(Value::Null),
-                "This is a non-interactive session. Operator input is unavailable.",
-            );
-            send_json(stdin, &response).await?;
-            return Ok(RuntimeMessageOutcome::Continue);
-        }
-        _ => {}
-    }
-
     if is_turn_completed(parsed) {
-        return Ok(RuntimeMessageOutcome::TurnCompleted);
+        return RuntimeMessageDecision::Outcome(RuntimeMessageOutcome::TurnCompleted);
     }
     if is_turn_failed(parsed) {
-        return Ok(RuntimeMessageOutcome::TurnFailed);
+        return RuntimeMessageDecision::Outcome(RuntimeMessageOutcome::TurnFailed);
     }
     if is_turn_cancelled(parsed) {
-        return Ok(RuntimeMessageOutcome::TurnCancelled);
+        return RuntimeMessageDecision::Outcome(RuntimeMessageOutcome::TurnCancelled);
     }
 
-    Ok(RuntimeMessageOutcome::Continue)
+    RuntimeMessageDecision::Outcome(RuntimeMessageOutcome::Continue)
+}
+
+fn automatic_runtime_response(method: Option<&str>, request_id: Value) -> Option<Value> {
+    let response_kind = AUTOMATIC_RESPONSE_RULES
+        .iter()
+        .find_map(|(name, response_kind)| (*name == method?).then_some(*response_kind))?;
+
+    Some(match response_kind {
+        AutomaticResponseKind::Approval(approved) => approval_response(request_id, approved),
+        AutomaticResponseKind::ApprovalDecision(decision) => {
+            approval_decision_response(request_id, decision)
+        }
+        AutomaticResponseKind::ToolUserInput(text) => tool_user_input_response(request_id, text),
+    })
 }
 
 async fn send_json(
@@ -626,6 +677,68 @@ while IFS= read -r line; do
     if [[ "$line" != *'"success":'* ]]; then
       exit 92
     fi
+    echo '{"method":"turn/completed","params":{"threadId":"thread-1","turnId":"turn-1"}}'
+    exit 0
+  fi
+done
+"#,
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).unwrap();
+        script_path
+    }
+
+    fn write_user_input_app_server_script(root: &Path) -> PathBuf {
+        let script_path = root.join("fake-codex-user-input.sh");
+        fs::write(
+            &script_path,
+            r#"#!/bin/bash
+set -euo pipefail
+while IFS= read -r line; do
+  if [[ "$line" == *'"method":"initialize"'* ]]; then
+    echo '{"id":1,"result":{"serverInfo":{"name":"fake"}}}'
+  elif [[ "$line" == *'"method":"thread/start"'* ]]; then
+    echo '{"id":2,"result":{"thread":{"id":"thread-1"}}}'
+  elif [[ "$line" == *'"method":"turn/start"'* ]]; then
+    echo '{"id":4,"result":{"turn":{"id":"turn-1"}}}'
+    echo '{"id":"input-1","method":"item/tool/requestUserInput","params":{"prompt":"Need operator input"}}'
+  elif [[ "$line" == *'"id":"input-1"'* ]]; then
+    if [[ "$line" != *'non-interactive session'* ]]; then
+      exit 93
+    fi
+    echo '{"method":"turn/completed","params":{"threadId":"thread-1","turnId":"turn-1"}}'
+    exit 0
+  fi
+done
+"#,
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).unwrap();
+        script_path
+    }
+
+    fn write_startup_user_input_app_server_script(root: &Path) -> PathBuf {
+        let script_path = root.join("fake-codex-startup-user-input.sh");
+        fs::write(
+            &script_path,
+            r#"#!/bin/bash
+set -euo pipefail
+while IFS= read -r line; do
+  if [[ "$line" == *'"method":"initialize"'* ]]; then
+    echo '{"id":1,"result":{"serverInfo":{"name":"fake"}}}'
+  elif [[ "$line" == *'"method":"thread/start"'* ]]; then
+    echo '{"id":"input-1","method":"item/tool/requestUserInput","params":{"prompt":"Need operator input before thread"}}'
+    echo '{"id":2,"result":{"thread":{"id":"thread-1"}}}'
+  elif [[ "$line" == *'"id":"input-1"'* ]]; then
+    if [[ "$line" != *'non-interactive session'* ]]; then
+      exit 94
+    fi
+  elif [[ "$line" == *'"method":"turn/start"'* ]]; then
+    echo '{"id":4,"result":{"turn":{"id":"turn-1"}}}'
     echo '{"method":"turn/completed","params":{"threadId":"thread-1","turnId":"turn-1"}}'
     exit 0
   fi
@@ -753,6 +866,54 @@ done
         assert!(response["output"].as_str().unwrap().contains("Linear"));
     }
 
+    #[test]
+    fn classify_runtime_message_prioritizes_tool_user_input_response() {
+        let parsed = json!({
+            "id": "input-1",
+            "method": "item/tool/requestUserInput",
+            "params": { "prompt": "Need operator input" }
+        });
+
+        match classify_runtime_message(&parsed) {
+            RuntimeMessageDecision::Respond(response) => {
+                assert_eq!(response["id"], Value::String("input-1".to_string()));
+                assert_eq!(
+                    response["result"]["text"],
+                    Value::String(
+                        "This is a non-interactive session. Operator input is unavailable."
+                            .to_string()
+                    )
+                );
+            }
+            _ => panic!("tool user input should be answered, not escalated"),
+        }
+    }
+
+    #[test]
+    fn automatic_runtime_response_maps_approval_variants_from_rule_table() {
+        let cases = [
+            (
+                "item/approval/request",
+                approval_response(json!("approval-0"), true),
+            ),
+            (
+                "item/commandExecution/requestApproval",
+                approval_decision_response(json!("approval-1"), APPROVAL_ACCEPT_FOR_SESSION),
+            ),
+            (
+                "execCommandApproval",
+                approval_decision_response(json!("approval-2"), APPROVAL_APPROVED_FOR_SESSION),
+            ),
+        ];
+
+        for (index, (method, expected)) in cases.into_iter().enumerate() {
+            let response =
+                automatic_runtime_response(Some(method), json!(format!("approval-{index}")))
+                    .expect("response should exist");
+            assert_eq!(response, expected);
+        }
+    }
+
     #[tokio::test]
     async fn run_attempt_handles_interleaved_notifications_and_dynamic_tool_calls() {
         let root = std::env::temp_dir().join(format!(
@@ -782,6 +943,108 @@ done
         };
         let workspace = PreparedWorkspace {
             path: root.join("workspace-tool"),
+            created_now: true,
+        };
+        fs::create_dir_all(&workspace.path).unwrap();
+
+        let runtime = CodexAgentRuntime::new();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        runtime
+            .run_attempt(
+                &config,
+                &workflow,
+                &issue,
+                None,
+                &workspace,
+                cancel_rx,
+                || async { Ok(false) },
+                |_| {},
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_attempt_answers_tool_user_input_requests_without_operator_input() {
+        let root = std::env::temp_dir().join(format!(
+            "symphony-client-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let script_path = write_user_input_app_server_script(&root);
+        let config = test_config(&script_path);
+        let workflow = WorkflowDefinition {
+            config: Map::new(),
+            prompt_template: "hello {{ issue.identifier }}".to_string(),
+        };
+        let issue = Issue {
+            id: "issue-1".to_string(),
+            identifier: "SYM-1".to_string(),
+            title: "Tool input".to_string(),
+            description: None,
+            priority: Some(1),
+            state: "Todo".to_string(),
+            branch_name: None,
+            url: None,
+            labels: Vec::new(),
+            blocked_by: Vec::new(),
+            created_at: None,
+            updated_at: None,
+        };
+        let workspace = PreparedWorkspace {
+            path: root.join("workspace-user-input"),
+            created_now: true,
+        };
+        fs::create_dir_all(&workspace.path).unwrap();
+
+        let runtime = CodexAgentRuntime::new();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        runtime
+            .run_attempt(
+                &config,
+                &workflow,
+                &issue,
+                None,
+                &workspace,
+                cancel_rx,
+                || async { Ok(false) },
+                |_| {},
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_attempt_handles_tool_user_input_during_startup_wait() {
+        let root = std::env::temp_dir().join(format!(
+            "symphony-client-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let script_path = write_startup_user_input_app_server_script(&root);
+        let config = test_config(&script_path);
+        let workflow = WorkflowDefinition {
+            config: Map::new(),
+            prompt_template: "hello {{ issue.identifier }}".to_string(),
+        };
+        let issue = Issue {
+            id: "issue-1".to_string(),
+            identifier: "SYM-1".to_string(),
+            title: "Startup tool input".to_string(),
+            description: None,
+            priority: Some(1),
+            state: "Todo".to_string(),
+            branch_name: None,
+            url: None,
+            labels: Vec::new(),
+            blocked_by: Vec::new(),
+            created_at: None,
+            updated_at: None,
+        };
+        let workspace = PreparedWorkspace {
+            path: root.join("workspace-startup-user-input"),
             created_now: true,
         };
         fs::create_dir_all(&workspace.path).unwrap();

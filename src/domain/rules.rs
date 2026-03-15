@@ -1,4 +1,8 @@
+use std::{sync::LazyLock, time::Instant};
+
 use crate::domain::{config::ServiceConfig, issue::Issue, state::RetryEntry};
+
+static MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 pub fn normalize_state(state: &str) -> String {
     state.trim().to_lowercase()
@@ -82,8 +86,12 @@ pub fn retry_backoff_ms(attempt: u32, cap_ms: u64) -> u64 {
     base.min(cap_ms)
 }
 
+pub fn monotonic_now_ms() -> u64 {
+    MONOTONIC_EPOCH.elapsed().as_millis() as u64
+}
+
 pub fn retry_entry_due(
-    now_epoch_ms: i64,
+    now_ms: u64,
     issue_id: &str,
     identifier: &str,
     attempt: u32,
@@ -94,7 +102,7 @@ pub fn retry_entry_due(
         issue_id: issue_id.to_string(),
         identifier: identifier.to_string(),
         attempt,
-        due_at_epoch_ms: now_epoch_ms + retry_backoff_ms(attempt, cap_ms) as i64,
+        due_at_ms: now_ms.saturating_add(retry_backoff_ms(attempt, cap_ms)),
         error,
     }
 }
@@ -115,6 +123,13 @@ mod tests {
         assert_eq!(retry_backoff_ms(1, 300_000), 1_000);
         assert_eq!(retry_backoff_ms(2, 300_000), 2_000);
         assert_eq!(retry_backoff_ms(100, 300_000), 300_000);
+    }
+
+    #[test]
+    fn retry_entry_due_uses_monotonic_milliseconds() {
+        let now_ms = monotonic_now_ms();
+        let entry = retry_entry_due(now_ms, "issue-1", "SYM-1", 2, None, 300_000);
+        assert_eq!(entry.due_at_ms, now_ms + 2_000);
     }
 
     #[test]

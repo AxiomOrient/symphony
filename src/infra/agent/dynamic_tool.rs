@@ -6,41 +6,89 @@ use crate::{
 };
 
 const LINEAR_GRAPHQL_TOOL: &str = "linear_graphql";
+const LINEAR_GRAPHQL_QUERY_ARG: &str = "query";
+const LINEAR_GRAPHQL_VARIABLES_ARG: &str = "variables";
+const TRACKER_API_KEY_HINT: &str =
+    "Symphony is missing Linear auth. Set `tracker.api_key` in `WORKFLOW.md` or export `LINEAR_API_KEY`.";
+const MISSING_QUERY_MESSAGE: &str = "`linear_graphql` requires a non-empty `query` string.";
+const INVALID_ARGUMENTS_MESSAGE: &str =
+    "`linear_graphql` expects either a GraphQL query string or an object with `query` and optional `variables`.";
+const INVALID_VARIABLES_MESSAGE: &str =
+    "`linear_graphql.variables` must be a JSON object when provided.";
+const LINEAR_REQUEST_FAILURE_MESSAGE: &str =
+    "Linear GraphQL request failed before receiving a successful response.";
+const TOOL_EXECUTION_FAILURE_MESSAGE: &str = "Linear GraphQL tool execution failed.";
+
+#[derive(Clone, Copy)]
+struct ToolDefinition {
+    name: &'static str,
+    description: &'static str,
+    required_argument: &'static str,
+    argument_rules: &'static [ToolArgumentRule],
+}
+
+#[derive(Clone, Copy)]
+struct ToolArgumentRule {
+    name: &'static str,
+    schema: fn() -> Value,
+}
+
+const LINEAR_GRAPHQL_ARGUMENT_RULES: &[ToolArgumentRule] = &[
+    ToolArgumentRule {
+        name: LINEAR_GRAPHQL_QUERY_ARG,
+        schema: query_argument_schema,
+    },
+    ToolArgumentRule {
+        name: LINEAR_GRAPHQL_VARIABLES_ARG,
+        schema: variables_argument_schema,
+    },
+];
+
+const TOOL_DEFINITIONS: &[ToolDefinition] = &[ToolDefinition {
+    name: LINEAR_GRAPHQL_TOOL,
+    description:
+        "Execute a raw GraphQL query or mutation against Linear using Symphony's configured auth.",
+    required_argument: LINEAR_GRAPHQL_QUERY_ARG,
+    argument_rules: LINEAR_GRAPHQL_ARGUMENT_RULES,
+}];
+
+#[derive(Default)]
+struct LinearGraphqlArgumentsBuilder {
+    query: Option<String>,
+    variables: Option<Value>,
+}
+
+struct LinearGraphqlArguments {
+    query: String,
+    variables: Value,
+}
+
+#[derive(Clone, Copy)]
+enum LinearGraphqlArgumentKey {
+    Query,
+    Variables,
+}
+
+const LINEAR_GRAPHQL_ARGUMENT_KEYS: &[LinearGraphqlArgumentKey] = &[
+    LinearGraphqlArgumentKey::Query,
+    LinearGraphqlArgumentKey::Variables,
+];
 
 pub fn tool_specs() -> Vec<Value> {
-    vec![json!({
-        "name": LINEAR_GRAPHQL_TOOL,
-        "description": "Execute a raw GraphQL query or mutation against Linear using Symphony's configured auth.",
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["query"],
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "GraphQL query or mutation document to execute against Linear."
-                },
-                "variables": {
-                    "type": ["object", "null"],
-                    "description": "Optional GraphQL variables object.",
-                    "additionalProperties": true
-                }
-            }
-        }
-    })]
+    TOOL_DEFINITIONS.iter().map(tool_spec).collect()
 }
 
 pub async fn execute(tool: &str, arguments: Value, config: &ServiceConfig) -> Value {
-    match tool {
-        LINEAR_GRAPHQL_TOOL => {
+    match tool_definition(tool) {
+        Some(definition) if definition.name == LINEAR_GRAPHQL_TOOL => {
             execute_linear_graphql_with(arguments, |query, variables| async move {
                 linear::graphql_raw(config, &query, variables).await
             })
             .await
         }
-        other => failure_response(json!({
+        _ => failure_response(json!({
             "error": {
-                "message": format!("Unsupported dynamic tool: {other:?}."),
+                "message": format!("Unsupported dynamic tool: {tool:?}."),
                 "supportedTools": supported_tool_names(),
             }
         })),
@@ -52,10 +100,11 @@ where
     F: FnMut(String, Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, SymphonyError>>,
 {
-    let (query, variables) = match normalize_linear_graphql_arguments(arguments) {
-        Ok(value) => value,
-        Err(reason) => return failure_response(tool_error_payload(reason)),
-    };
+    let LinearGraphqlArguments { query, variables } =
+        match normalize_linear_graphql_arguments(arguments) {
+            Ok(value) => value,
+            Err(reason) => return failure_response(tool_error_payload(reason)),
+        };
 
     match linear_client(query, variables).await {
         Ok(payload) => graphql_response(payload),
@@ -63,37 +112,39 @@ where
     }
 }
 
-fn normalize_linear_graphql_arguments(arguments: Value) -> Result<(String, Value), ToolError> {
+fn normalize_linear_graphql_arguments(
+    arguments: Value,
+) -> Result<LinearGraphqlArguments, ToolError> {
     match arguments {
         Value::String(query) => {
             let trimmed = query.trim().to_string();
             if trimmed.is_empty() {
                 Err(ToolError::MissingQuery)
             } else {
-                Ok((trimmed, json!({})))
+                Ok(LinearGraphqlArguments {
+                    query: trimmed,
+                    variables: json!({}),
+                })
             }
         }
-        Value::Object(arguments) => {
-            let query = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|query| !query.is_empty())
-                .ok_or(ToolError::MissingQuery)?
-                .to_string();
-
-            let variables = arguments
-                .get("variables")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if !variables.is_object() && !variables.is_null() {
-                return Err(ToolError::InvalidVariables);
-            }
-
-            Ok((query, variables))
-        }
+        Value::Object(arguments) => normalize_linear_graphql_object(arguments),
         _ => Err(ToolError::InvalidArguments),
     }
+}
+
+fn normalize_linear_graphql_object(
+    arguments: serde_json::Map<String, Value>,
+) -> Result<LinearGraphqlArguments, ToolError> {
+    let builder = LINEAR_GRAPHQL_ARGUMENT_KEYS
+        .iter()
+        .try_fold(LinearGraphqlArgumentsBuilder::default(), |builder, key| {
+            key.parse(arguments.get(key.name()), builder)
+        })?;
+
+    Ok(LinearGraphqlArguments {
+        query: builder.query.ok_or(ToolError::MissingQuery)?,
+        variables: builder.variables.unwrap_or_else(|| json!({})),
+    })
 }
 
 fn graphql_response(payload: Value) -> Value {
@@ -122,36 +173,99 @@ fn dynamic_tool_response(success: bool, output: String) -> Value {
     })
 }
 
+fn tool_definition(name: &str) -> Option<&'static ToolDefinition> {
+    TOOL_DEFINITIONS
+        .iter()
+        .find(|definition| definition.name == name)
+}
+
+fn tool_spec(definition: &ToolDefinition) -> Value {
+    let properties = definition
+        .argument_rules
+        .iter()
+        .map(|rule| (rule.name.to_string(), (rule.schema)()))
+        .collect::<serde_json::Map<_, _>>();
+
+    json!({
+        "name": definition.name,
+        "description": definition.description,
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [definition.required_argument],
+            "properties": properties,
+        }
+    })
+}
+
+fn query_argument_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "GraphQL query or mutation document to execute against Linear."
+    })
+}
+
+fn variables_argument_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Optional GraphQL variables object.",
+        "additionalProperties": true
+    })
+}
+
+impl LinearGraphqlArgumentKey {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Query => LINEAR_GRAPHQL_QUERY_ARG,
+            Self::Variables => LINEAR_GRAPHQL_VARIABLES_ARG,
+        }
+    }
+
+    fn parse(
+        &self,
+        value: Option<&Value>,
+        mut builder: LinearGraphqlArgumentsBuilder,
+    ) -> Result<LinearGraphqlArgumentsBuilder, ToolError> {
+        match self {
+            Self::Query => {
+                builder.query = value
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|query| !query.is_empty())
+                    .map(ToString::to_string);
+                Ok(builder)
+            }
+            Self::Variables => {
+                let variables = value.cloned().unwrap_or_else(|| json!({}));
+                if !variables.is_object() && !variables.is_null() {
+                    return Err(ToolError::InvalidVariables);
+                }
+                builder.variables = Some(variables);
+                Ok(builder)
+            }
+        }
+    }
+}
+
 fn encode_payload(payload: &Value) -> String {
     serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string())
 }
 
 fn supported_tool_names() -> Vec<&'static str> {
-    vec![LINEAR_GRAPHQL_TOOL]
+    TOOL_DEFINITIONS
+        .iter()
+        .map(|definition| definition.name)
+        .collect()
 }
 
 fn tool_error_payload(error: impl Into<ToolError>) -> Value {
     match error.into() {
-        ToolError::MissingQuery => json!({
-            "error": {
-                "message": "`linear_graphql` requires a non-empty `query` string."
-            }
-        }),
-        ToolError::InvalidArguments => json!({
-            "error": {
-                "message": "`linear_graphql` expects either a GraphQL query string or an object with `query` and optional `variables`."
-            }
-        }),
-        ToolError::InvalidVariables => json!({
-            "error": {
-                "message": "`linear_graphql.variables` must be a JSON object when provided."
-            }
-        }),
-        ToolError::Symphony(SymphonyError::MissingTrackerApiKey) => json!({
-            "error": {
-                "message": "Symphony is missing Linear auth. Set `linear.api_key` in `WORKFLOW.md` or export `LINEAR_API_KEY`."
-            }
-        }),
+        ToolError::MissingQuery => error_message_payload(MISSING_QUERY_MESSAGE),
+        ToolError::InvalidArguments => error_message_payload(INVALID_ARGUMENTS_MESSAGE),
+        ToolError::InvalidVariables => error_message_payload(INVALID_VARIABLES_MESSAGE),
+        ToolError::Symphony(SymphonyError::MissingTrackerApiKey) => {
+            error_message_payload(TRACKER_API_KEY_HINT)
+        }
         ToolError::Symphony(SymphonyError::LinearApiStatus { status }) => json!({
             "error": {
                 "message": format!("Linear GraphQL request failed with HTTP {status}."),
@@ -160,19 +274,28 @@ fn tool_error_payload(error: impl Into<ToolError>) -> Value {
         }),
         ToolError::Symphony(SymphonyError::LinearApiRequest { message }) => json!({
             "error": {
-                "message": "Linear GraphQL request failed before receiving a successful response.",
+                "message": LINEAR_REQUEST_FAILURE_MESSAGE,
                 "reason": message
             }
         }),
         ToolError::Symphony(other) => json!({
             "error": {
-                "message": "Linear GraphQL tool execution failed.",
+                "message": TOOL_EXECUTION_FAILURE_MESSAGE,
                 "reason": other.to_string()
             }
         }),
     }
 }
 
+fn error_message_payload(message: &str) -> Value {
+    json!({
+        "error": {
+            "message": message
+        }
+    })
+}
+
+#[derive(Debug)]
 enum ToolError {
     MissingQuery,
     InvalidArguments,
@@ -236,6 +359,34 @@ mod tests {
         assert_eq!(specs[0]["inputSchema"]["required"], json!(["query"]));
     }
 
+    #[test]
+    fn tool_definition_table_drives_supported_tool_names_and_specs() {
+        let definition = tool_definition("linear_graphql").expect("definition should exist");
+        assert_eq!(definition.name, "linear_graphql");
+        assert_eq!(supported_tool_names(), vec!["linear_graphql"]);
+
+        let spec = tool_spec(definition);
+        assert_eq!(spec["name"], Value::String("linear_graphql".to_string()));
+        assert_eq!(
+            spec["inputSchema"]["properties"]["query"]["description"],
+            Value::String(
+                "GraphQL query or mutation document to execute against Linear.".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn normalize_linear_graphql_object_uses_key_rules_to_build_arguments() {
+        let normalized = normalize_linear_graphql_arguments(json!({
+            "query": " query Viewer { viewer { id } } ",
+            "variables": { "id": "c1" }
+        }))
+        .expect("arguments should normalize");
+
+        assert_eq!(normalized.query, "query Viewer { viewer { id } }");
+        assert_eq!(normalized.variables, json!({ "id": "c1" }));
+    }
+
     #[tokio::test]
     async fn unsupported_tool_returns_supported_tool_list() {
         let response = execute("not_a_real_tool", json!({}), &test_config()).await;
@@ -282,5 +433,21 @@ mod tests {
 
         assert_eq!(response["success"], Value::Bool(true));
         assert!(response["output"].as_str().unwrap().contains("usr_123"));
+    }
+
+    #[tokio::test]
+    async fn missing_tracker_api_key_message_uses_tracker_namespace() {
+        let response = execute_linear_graphql_with(
+            json!({
+                "query": "query Viewer { viewer { id } }"
+            }),
+            |_query, _variables| async { Err(SymphonyError::MissingTrackerApiKey) },
+        )
+        .await;
+
+        assert_eq!(response["success"], Value::Bool(false));
+        let output = response["output"].as_str().unwrap();
+        assert!(output.contains("tracker.api_key"));
+        assert!(!output.contains("linear.api_key"));
     }
 }

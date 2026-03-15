@@ -12,6 +12,25 @@ use crate::{
     },
 };
 
+const ARTIFACT_TMP: &str = "tmp";
+const ARTIFACT_ELIXIR_LS: &str = ".elixir_ls";
+const TRANSIENT_ARTIFACTS: &[&str] = &[ARTIFACT_TMP, ARTIFACT_ELIXIR_LS];
+
+#[derive(Clone, Copy)]
+enum HookStage {
+    AfterCreate,
+    BeforeRun,
+    AfterRun,
+    BeforeRemove,
+}
+
+#[derive(Clone, Copy)]
+struct HookPolicy {
+    name: &'static str,
+    ignore_failure: bool,
+    requires_existing_workspace: bool,
+}
+
 async fn remove_artifact(path: PathBuf) -> Result<(), SymphonyError> {
     match tokio::fs::symlink_metadata(&path).await {
         Ok(metadata) => {
@@ -53,10 +72,9 @@ impl FsWorkspaceStore {
     }
 
     async fn cleanup_transient_artifacts(path: &Path) -> Result<(), SymphonyError> {
-        tokio::try_join!(
-            remove_artifact(path.join("tmp")),
-            remove_artifact(path.join(".elixir_ls")),
-        )?;
+        for artifact in TRANSIENT_ARTIFACTS {
+            remove_artifact(path.join(artifact)).await?;
+        }
         Ok(())
     }
 
@@ -98,6 +116,64 @@ impl FsWorkspaceStore {
             })
         }
     }
+
+    fn hook_policy(stage: HookStage) -> HookPolicy {
+        match stage {
+            HookStage::AfterCreate => HookPolicy {
+                name: "after_create",
+                ignore_failure: false,
+                requires_existing_workspace: false,
+            },
+            HookStage::BeforeRun => HookPolicy {
+                name: "before_run",
+                ignore_failure: false,
+                requires_existing_workspace: false,
+            },
+            HookStage::AfterRun => HookPolicy {
+                name: "after_run",
+                ignore_failure: true,
+                requires_existing_workspace: false,
+            },
+            HookStage::BeforeRemove => HookPolicy {
+                name: "before_remove",
+                ignore_failure: true,
+                requires_existing_workspace: true,
+            },
+        }
+    }
+
+    fn hook_script(config: &ServiceConfig, stage: HookStage) -> Option<&str> {
+        match stage {
+            HookStage::AfterCreate => config.hooks.after_create.as_deref(),
+            HookStage::BeforeRun => config.hooks.before_run.as_deref(),
+            HookStage::AfterRun => config.hooks.after_run.as_deref(),
+            HookStage::BeforeRemove => config.hooks.before_remove.as_deref(),
+        }
+    }
+
+    async fn execute_hook_stage(
+        config: &ServiceConfig,
+        stage: HookStage,
+        workspace_path: &Path,
+    ) -> Result<(), SymphonyError> {
+        let Some(script) = Self::hook_script(config, stage) else {
+            return Ok(());
+        };
+        let policy = Self::hook_policy(stage);
+        if policy.requires_existing_workspace
+            && !tokio::fs::try_exists(workspace_path).await.unwrap_or(false)
+        {
+            return Ok(());
+        }
+
+        let result =
+            Self::run_hook(script, workspace_path, config.hooks.timeout_ms, policy.name).await;
+        if policy.ignore_failure {
+            Ok(())
+        } else {
+            result
+        }
+    }
 }
 
 #[async_trait]
@@ -127,9 +203,7 @@ impl WorkspaceStore for FsWorkspaceStore {
             }
         } else {
             tokio::fs::create_dir_all(&path).await?;
-            if let Some(script) = &config.hooks.after_create {
-                Self::run_hook(script, &path, config.hooks.timeout_ms, "after_create").await?;
-            }
+            Self::execute_hook_stage(config, HookStage::AfterCreate, &path).await?;
         }
 
         Self::cleanup_transient_artifacts(&path).await?;
@@ -146,15 +220,7 @@ impl WorkspaceStore for FsWorkspaceStore {
         _issue: &Issue,
         workspace: &PreparedWorkspace,
     ) -> Result<(), SymphonyError> {
-        if let Some(script) = &config.hooks.before_run {
-            Self::run_hook(
-                script,
-                &workspace.path,
-                config.hooks.timeout_ms,
-                "before_run",
-            )
-            .await?;
-        }
+        Self::execute_hook_stage(config, HookStage::BeforeRun, &workspace.path).await?;
         Ok(())
     }
 
@@ -164,15 +230,7 @@ impl WorkspaceStore for FsWorkspaceStore {
         _issue: &Issue,
         workspace: &PreparedWorkspace,
     ) -> Result<(), SymphonyError> {
-        if let Some(script) = &config.hooks.after_run {
-            let _ = Self::run_hook(
-                script,
-                &workspace.path,
-                config.hooks.timeout_ms,
-                "after_run",
-            )
-            .await;
-        }
+        Self::execute_hook_stage(config, HookStage::AfterRun, &workspace.path).await?;
         Ok(())
     }
 
@@ -182,13 +240,7 @@ impl WorkspaceStore for FsWorkspaceStore {
         issue_identifier: &str,
     ) -> Result<(), SymphonyError> {
         let path = Self::workspace_path(config, issue_identifier);
-
-        if let Some(script) = &config.hooks.before_remove {
-            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                let _ =
-                    Self::run_hook(script, &path, config.hooks.timeout_ms, "before_remove").await;
-            }
-        }
+        Self::execute_hook_stage(config, HookStage::BeforeRemove, &path).await?;
 
         match tokio::fs::remove_dir_all(&path).await {
             Ok(()) => Ok(()),
@@ -243,6 +295,24 @@ mod tests {
             created_at: None,
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn hook_policy_encodes_failure_and_existence_rules_by_stage() {
+        let before_run = FsWorkspaceStore::hook_policy(HookStage::BeforeRun);
+        assert_eq!(before_run.name, "before_run");
+        assert!(!before_run.ignore_failure);
+        assert!(!before_run.requires_existing_workspace);
+
+        let after_run = FsWorkspaceStore::hook_policy(HookStage::AfterRun);
+        assert_eq!(after_run.name, "after_run");
+        assert!(after_run.ignore_failure);
+        assert!(!after_run.requires_existing_workspace);
+
+        let before_remove = FsWorkspaceStore::hook_policy(HookStage::BeforeRemove);
+        assert_eq!(before_remove.name, "before_remove");
+        assert!(before_remove.ignore_failure);
+        assert!(before_remove.requires_existing_workspace);
     }
 
     #[tokio::test]
@@ -377,5 +447,29 @@ mod tests {
         store.remove_if_exists(&config, "SYM-1").await.unwrap();
 
         assert!(!tokio::fs::try_exists(&workspace).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn before_remove_skips_hook_when_workspace_is_missing() {
+        let root = test_root();
+        let mut workflow_root = Map::new();
+        workflow_root.insert(
+            "workspace".to_string(),
+            Value::Object(Map::from_iter([(
+                "root".to_string(),
+                Value::from(root.display().to_string()),
+            )])),
+        );
+        workflow_root.insert(
+            "hooks".to_string(),
+            Value::Object(Map::from_iter([(
+                "before_remove".to_string(),
+                Value::from("exit 1"),
+            )])),
+        );
+        let config = ServiceConfig::from_workflow_config(&workflow_root).unwrap();
+        let store = FsWorkspaceStore::new();
+
+        store.remove_if_exists(&config, "SYM-1").await.unwrap();
     }
 }
